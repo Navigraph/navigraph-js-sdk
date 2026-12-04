@@ -22,7 +22,6 @@
     "postpack": "bun run --filter './packages/*' postpack",
     "test": "vitest run",
     "typecheck": "tsc --noEmit && bun run --filter './examples/*' typecheck",
-    "release": "changeset publish",
     "version": "changeset version && bun install --lockfile-only"
   },
   "devDependencies": {
