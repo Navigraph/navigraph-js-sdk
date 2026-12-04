@@ -1,7 +1,7 @@
 name: Release
 
 # A copy of Navigraph/workflows' changesets-release.yml, which public repos can't call, that publishes to npm with
-# trusted publishing instead of to GitHub Packages.
+# trusted publishing instead of to GitHub Packages, and posts each release to Discord.
 #
 # Only the pack job runs install scripts and builds code, and it holds no write tokens. The version and publish jobs
 # hold tokens, so they install without dependency install scripts and run nothing but the Changesets CLI.
@@ -109,17 +109,12 @@ jobs:
     needs: [select-mode, pack]
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write # to push tags and create releases
       id-token: write # for npm trusted publishing
+    outputs:
+      published: ${{ steps.publish.outputs.published }}
+      published_packages: ${{ steps.publish.outputs.published-packages }}
     steps:
-      - name: Mint App token
-        id: app-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ vars.NAVIGRAPH_APP_CLIENT_ID }}
-          private-key: ${{ secrets.NAVIGRAPH_APP_PRIVATE_KEY }}
-          permission-contents: write # to push tags and create releases
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0 # with tags, so only new versions are tagged
@@ -138,8 +133,52 @@ jobs:
 
       - run: bun install --frozen-lockfile --ignore-scripts
 
-      # tags and releases come from the App
-      - uses: changesets/action/publish@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
+      - id: publish
+        uses: changesets/action/publish@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
         with:
-          github-token: ${{ steps.app-token.outputs.token }}
           pack-dir-artifact-id: ${{ needs.pack.outputs.pack-dir-artifact-id }}
+
+  notify:
+    name: Notify Discord
+    if: needs.publish.outputs.published == 'true'
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          PUBLISHED_PACKAGES: ${{ needs.publish.outputs.published_packages }}
+          DISCORD_WEBHOOK_URL: https://discord.com/api/webhooks/${{ secrets.DISCORD_WEBHOOK_ID }}/${{ secrets.DISCORD_WEBHOOK_TOKEN }}
+        with:
+          script: |
+            const regex = /Thanks \[@\S+\]\(\S+\)!(.*)$/gm
+
+            for (const pkg of JSON.parse(process.env.PUBLISHED_PACKAGES)) {
+              const { data: release } = await github.rest.repos.getReleaseByTag({
+                ...context.repo,
+                tag: `${pkg.name}@${pkg.version}`,
+              })
+              const { name, tag_name, body, html_url: url } = release
+              const isRootPkg = !tag_name.startsWith("@") && !body.includes("Thanks")
+
+              const message = {
+                embeds: [
+                  {
+                    title: `Release - ${name}`,
+                    description: isRootPkg
+                      ? "Automatically updated to include recent changes to other SDK submodules"
+                      : Array.from(body.matchAll(regex)).map(match => match[1]).join("\n\n"),
+                    url,
+                    color: 3447003,
+                  },
+                ],
+              }
+
+              const res = await fetch(process.env.DISCORD_WEBHOOK_URL, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(message),
+              })
+              console.log(await res.text())
+            }
